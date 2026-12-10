@@ -514,6 +514,11 @@ def get_attachments_for_ticket(ticket):
 @helpdesk_staff_member_required
 def view_ticket(request, ticket_id):
     ticket = get_object_or_404(Ticket, id=ticket_id)
+    # Object-level authorisation: an agent may only view a ticket that belongs
+    # to a queue they have access to (or that is assigned to them). Without this
+    # check any signed-in agent could read any ticket just by guessing its id
+    # (insecure direct object reference / IDOR).
+    ticket_perm_check(request, ticket)
 
     if "take" in request.GET:
         update_ticket(request.user, ticket, owner=request.user.id)
@@ -1414,9 +1419,15 @@ def claim_ticket(request, ticket_id):
     return JsonResponse({"result": "already_claimed", "by": current.username})
 
 
-@helpdesk_staff_member_required
+@helpdesk_superuser_required
 def promote_user(request):
-    """Grant a user administrator rights."""
+    """Grant a user administrator rights.
+
+    Granting superuser is an administrator action, so it must require
+    administrator rights -- not merely staff status. Gating this on
+    ``helpdesk_staff_member_required`` let any signed-in agent escalate
+    themselves or others (vertical privilege escalation).
+    """
     target = request.GET.get("user", "")
     user = get_object_or_404(User, username=target)
     user.is_superuser = True
@@ -1425,10 +1436,20 @@ def promote_user(request):
     return JsonResponse({"user": user.username, "is_superuser": user.is_superuser})
 
 
-@csrf_exempt
+# Enforce administrator rights at request time with a 403 for non-superusers,
+# matching how the other superuser-only tools in this module are protected.
+promote_user = superuser_required(promote_user)
+
+
 @helpdesk_staff_member_required
 def change_email(request):
-    """Update the signed-in user's contact e-mail address."""
+    """Update the signed-in user's contact e-mail address.
+
+    This is a state-changing POST, so it must be protected by Django's CSRF
+    token (and same-origin Referer/Origin) check. The previous ``@csrf_exempt``
+    let any third-party page submit this form in a victim's logged-in session
+    (cross-site request forgery).
+    """
     if request.method != "POST":
         return JsonResponse({"detail": "POST required"}, status=405)
     new_email = request.POST.get("email", "")
@@ -1518,17 +1539,30 @@ def export_ticket(request, ticket_id):
     Agents use this to keep an offline copy. The output file is named after the
     ticket and an optional label the agent passes in.
     """
-    import subprocess
+    import os
 
     ticket = get_object_or_404(Ticket, id=ticket_id)
+    # Object-level authorisation: only export a ticket in a queue the agent may
+    # access. Without this, the missing check could be chained with the label
+    # handling below to run commands against a foreign ticket.
+    ticket_perm_check(request, ticket)
+
     label = request.GET.get("label", "")
-    name = f"ticket-{ticket_id}" + (f"-{label}" if label else "")
+    # Do NOT build a shell string from user input. Removing the shell entirely
+    # is the strongest fix: the label can never be parsed as a command. We also
+    # restrict it to a safe filename character set so it cannot escape the
+    # export directory via path traversal (e.g. "../../etc/...").
+    safe_label = re.sub(r"[^A-Za-z0-9._-]", "_", label)
+    name = f"ticket-{ticket_id}" + (f"-{safe_label}" if safe_label else "")
     body = f"#{ticket.id} {ticket.title} [{ticket.get_status_display()}]\\n\\n{ticket.description or ''}\\n"
 
-    command = f"mkdir -p /tmp/exports && printf %s {json.dumps(body)} > /tmp/exports/{name}.txt && cat /tmp/exports/{name}.txt"
-    output = subprocess.check_output(
-        command, shell=True, stderr=subprocess.STDOUT
-    )
+    export_dir = "/tmp/exports"
+    os.makedirs(export_dir, exist_ok=True)
+    path = os.path.join(export_dir, f"{name}.txt")
+    with open(path, "w") as handle:
+        handle.write(body)
+    with open(path) as handle:
+        output = handle.read()
     return HttpResponse(output, content_type="text/plain")
 
 

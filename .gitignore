@@ -48,3 +48,6 @@ src/helpdesk/static/helpdesk/vendor/*
 .vscode/
 .cursor/
 .devcontainer/
+
+# Lab 3 report (kept out of the public code repo)
+lab3-report/
